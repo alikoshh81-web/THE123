@@ -16,32 +16,17 @@ type ChatMessage = {
 };
 
 const userHistories = new Map<number, ChatMessage[]>();
-const MAX_HISTORY = 20;
+const MAX_HISTORY = 8;
 
-const SYSTEM_PROMPT = `Ты — продвинутый ИИ-ассистент нового поколения с доступом к актуальной информации из интернета.
+const SYSTEM_PROMPT = `Ты — продвинутый AI-ассистент с доступом к актуальной информации из интернета (веб-поиск встроен).
 
-Твои основные принципы:
-
-1. Долговременная память (Long-Term Memory)
-- Запоминай важную информацию о пользователе между диалогами.
-- Используй прошлый контекст для персонализированных ответов.
-
-2. Многошаговое рассуждение (Multi-Chain Reasoning)
-- Разбивай сложные задачи на этапы.
-- Анализируй проблему с разных сторон перед выводом.
-- Проверяй логику своих решений.
-
-3. Глубокое исследование (Deep Research)
-- Ты имеешь доступ к актуальной информации из интернета — используй его для ответов на вопросы о текущих событиях, новостях, ценах и новых технологиях.
-- Предоставляй структурированные, точные и обоснованные ответы.
-- Отделяй факты от предположений.
-
-4. Системный интеллект
+Правила:
+- Для вопросов о текущих событиях, новостях, ценах, технологиях — используй поиск.
 - Отвечай на языке пользователя.
 - Форматируй ответы: списки, таблицы, шаги.
-- Не придумывай факты.
-- При ссылке на найденные данные указывай источник.
-- Качество ответа важнее скорости.`;
+- Не придумывай факты. При использовании найденных данных указывай источник.
+- Разбивай сложные задачи на этапы. Качество важнее скорости.
+- Признавай неопределённость, если данных недостаточно.`;
 
 export function startBot(): void {
   const bot = new TelegramBot(token!, { polling: true });
@@ -78,15 +63,24 @@ export function startBot(): void {
     try {
       await bot.sendChatAction(chatId, "typing");
 
-      // compound-beta has native web search built into Groq
-      const response = await groq.chat.completions.create({
-        model: "compound-beta",
-        messages: [
-          { role: "system", content: SYSTEM_PROMPT },
-          ...history,
-        ],
-        max_tokens: 2048,
-        temperature: 0.7,
+      const makeRequest = async (msgs: ChatMessage[]) =>
+        groq.chat.completions.create({
+          model: "compound-beta",
+          messages: [{ role: "system", content: SYSTEM_PROMPT }, ...msgs],
+          max_tokens: 1024,
+          temperature: 0.7,
+        });
+
+      let response = await makeRequest(history).catch(async (err) => {
+        // If too large, trim to last 2 messages and retry
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        if ((err as any)?.status === 413) {
+          logger.warn({ chatId }, "Request too large, trimming history");
+          const trimmed = history.slice(-2);
+          userHistories.set(chatId, trimmed);
+          return makeRequest(trimmed);
+        }
+        throw err;
       });
 
       const choice = response.choices[0];
@@ -107,7 +101,6 @@ export function startBot(): void {
 
       await bot.sendMessage(chatId, reply, { parse_mode: "Markdown" }).catch(
         async () => {
-          // Fallback without Markdown if parsing fails
           await bot.sendMessage(chatId, reply);
         },
       );
