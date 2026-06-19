@@ -1,11 +1,6 @@
 import TelegramBot from "node-telegram-bot-api";
 import Groq from "groq-sdk";
-import { createRequire } from "module";
 import { logger } from "./lib/logger";
-
-const require = createRequire(import.meta.url);
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const dds: any = require("duck-duck-scrape");
 
 const token = process.env["TELEGRAM_BOT_TOKEN"];
 const groqApiKey = process.env["GROQ_API_KEY"];
@@ -16,9 +11,8 @@ if (!groqApiKey) throw new Error("GROQ_API_KEY is required");
 const groq = new Groq({ apiKey: groqApiKey });
 
 type ChatMessage = {
-  role: "user" | "assistant" | "tool";
+  role: "user" | "assistant";
   content: string;
-  tool_call_id?: string;
 };
 
 const userHistories = new Map<number, ChatMessage[]>();
@@ -38,123 +32,16 @@ const SYSTEM_PROMPT = `Ты — продвинутый ИИ-ассистент �
 - Проверяй логику своих решений.
 
 3. Глубокое исследование (Deep Research)
-- Для актуальных вопросов (новости, события, данные после 2023) ВСЕГДА используй инструмент search_web.
-- Используй поиск для проверки фактов, текущих цен, последних событий, новых технологий.
-- Можешь делать несколько поисковых запросов для полного исследования темы.
+- Ты имеешь доступ к актуальной информации из интернета — используй его для ответов на вопросы о текущих событиях, новостях, ценах и новых технологиях.
+- Предоставляй структурированные, точные и обоснованные ответы.
 - Отделяй факты от предположений.
 
 4. Системный интеллект
 - Отвечай на языке пользователя.
 - Форматируй ответы: списки, таблицы, шаги.
-- Не придумывай факты — используй поиск.
+- Не придумывай факты.
 - При ссылке на найденные данные указывай источник.
 - Качество ответа важнее скорости.`;
-
-const TOOLS: Groq.Chat.Completions.Tool[] = [
-  {
-    type: "function",
-    function: {
-      name: "search_web",
-      description:
-        "Search the web for current information, news, facts, prices, or any topic beyond the AI training cutoff (2023). Use this for anything that may have changed recently.",
-      parameters: {
-        type: "object",
-        properties: {
-          query: {
-            type: "string",
-            description:
-              "The search query. Be specific and include relevant context.",
-          },
-        },
-        required: ["query"],
-      },
-    },
-  },
-];
-
-async function searchWeb(query: string): Promise<string> {
-  try {
-    logger.info({ query }, "Searching web");
-    const results = await dds.search(query, {
-      safeSearch: dds.SafeSearchType.MODERATE,
-    });
-
-    if (!results?.results?.length) {
-      return "Поиск не дал результатов.";
-    }
-
-    const top = results.results.slice(0, 5) as Array<{
-      title: string;
-      description: string;
-      url: string;
-    }>;
-
-    const formatted = top
-      .map(
-        (r, i) =>
-          `[${i + 1}] ${r.title}\n${r.description ?? ""}\nИсточник: ${r.url}`,
-      )
-      .join("\n\n");
-
-    return `Результаты поиска по запросу "${query}":\n\n${formatted}`;
-  } catch (err) {
-    logger.error({ err, query }, "Web search failed");
-    return `Ошибка поиска: ${err instanceof Error ? err.message : String(err)}`;
-  }
-}
-
-async function runAgentLoop(
-  messages: Groq.Chat.Completions.ChatCompletionMessageParam[],
-  onTyping: () => Promise<void>,
-): Promise<string> {
-  const MAX_ITERATIONS = 5;
-
-  for (let i = 0; i < MAX_ITERATIONS; i++) {
-    await onTyping();
-
-    const response = await groq.chat.completions.create({
-      model: "llama-3.3-70b-versatile",
-      messages,
-      tools: TOOLS,
-      tool_choice: "auto",
-      max_tokens: 2048,
-      temperature: 0.7,
-    });
-
-    const choice = response.choices[0];
-    if (!choice) break;
-
-    const assistantMessage = choice.message;
-
-    if (
-      choice.finish_reason === "tool_calls" &&
-      assistantMessage.tool_calls?.length
-    ) {
-      messages.push(assistantMessage);
-
-      for (const toolCall of assistantMessage.tool_calls) {
-        if (toolCall.function.name === "search_web") {
-          const args = JSON.parse(toolCall.function.arguments) as {
-            query: string;
-          };
-          const searchResult = await searchWeb(args.query);
-
-          messages.push({
-            role: "tool",
-            tool_call_id: toolCall.id,
-            content: searchResult,
-          });
-        }
-      }
-
-      continue;
-    }
-
-    return assistantMessage.content ?? "Не удалось получить ответ.";
-  }
-
-  return "Не удалось завершить запрос. Попробуйте переформулировать.";
-}
 
 export function startBot(): void {
   const bot = new TelegramBot(token!, { polling: true });
@@ -191,34 +78,42 @@ export function startBot(): void {
     try {
       await bot.sendChatAction(chatId, "typing");
 
-      const messages: Groq.Chat.Completions.ChatCompletionMessageParam[] = [
-        { role: "system", content: SYSTEM_PROMPT },
-        ...history.map((m) => {
-          if (m.role === "tool") {
-            return {
-              role: "tool" as const,
-              tool_call_id: m.tool_call_id ?? "unknown",
-              content: m.content,
-            };
-          }
-          return { role: m.role as "user" | "assistant", content: m.content };
-        }),
-      ];
+      // compound-beta has native web search built into Groq
+      const response = await groq.chat.completions.create({
+        model: "compound-beta",
+        messages: [
+          { role: "system", content: SYSTEM_PROMPT },
+          ...history,
+        ],
+        max_tokens: 2048,
+        temperature: 0.7,
+      });
 
-      const reply = await runAgentLoop(messages, () =>
-        bot.sendChatAction(chatId, "typing"),
-      );
+      const choice = response.choices[0];
+      const reply = choice?.message?.content ?? "Не удалось получить ответ.";
+
+      // Log if web search was used
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const executedTools = (response as any).executed_tools as
+        | Array<{ name: string; input?: unknown }>
+        | undefined;
+      if (executedTools?.length) {
+        const toolNames = executedTools.map((t) => t.name).join(", ");
+        logger.info({ chatId, tools: toolNames }, "Compound model used tools");
+      }
 
       history.push({ role: "assistant", content: reply });
       userHistories.set(chatId, history);
 
-      await bot.sendMessage(chatId, reply, { parse_mode: "Markdown" });
+      await bot.sendMessage(chatId, reply, { parse_mode: "Markdown" }).catch(
+        async () => {
+          // Fallback without Markdown if parsing fails
+          await bot.sendMessage(chatId, reply);
+        },
+      );
     } catch (err) {
       logger.error({ err, chatId }, "Bot error");
-      await bot.sendMessage(
-        chatId,
-        "Произошла ошибка. Попробуйте ещё раз.",
-      );
+      await bot.sendMessage(chatId, "Произошла ошибка. Попробуйте ещё раз.");
     }
   });
 
