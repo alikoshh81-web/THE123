@@ -14,21 +14,23 @@ type ChatMessage = { role: "user" | "assistant"; content: string };
 const userHistories = new Map<number, ChatMessage[]>();
 const MAX_HISTORY = 10;
 
-const TODAY = new Date().toLocaleDateString("ru-RU", {
-  year: "numeric",
-  month: "long",
-  day: "numeric",
-});
+function getSystemPrompt(): string {
+  const today = new Date().toLocaleDateString("ru-RU", {
+    weekday: "long",
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+  });
+  return `Ты — продвинутый AI-ассистент с доступом к актуальной информации через инструменты поиска.
 
-const SYSTEM_PROMPT = `Ты — продвинутый AI-ассистент с доступом к актуальной информации через инструменты поиска.
-
-Сегодняшняя дата: ${TODAY}.
+Сегодняшняя дата: ${today}.
 
 Правила:
 - Для вопросов о событиях, технологиях, людях, продуктах после 2023 — ВСЕГДА вызывай search_web.
 - Для последних новостей — используй search_news.
 - Отвечай на языке пользователя. Форматируй ответы: списки, шаги, таблицы.
 - Не придумывай факты. Указывай источники при использовании найденных данных.`;
+}
 
 const TOOLS: Groq.Chat.Completions.Tool[] = [
   {
@@ -244,7 +246,7 @@ export function startBot(): void {
       await bot.sendChatAction(chatId, "typing");
 
       const messages: Groq.Chat.Completions.ChatCompletionMessageParam[] = [
-        { role: "system", content: SYSTEM_PROMPT },
+        { role: "system", content: getSystemPrompt() },
         ...history,
       ];
 
